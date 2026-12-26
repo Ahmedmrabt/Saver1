@@ -1,0 +1,373 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/ahmed/saver app/src/main/res/drawable
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "saver"
+          include ":app"
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id "com.android.application" version "8.7.3" apply false
+            id "org.jetbrains.kotlin.android" version "2.1.0" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id "com.android.application"
+            id "org.jetbrains.kotlin.android"
+          }
+          android {
+            namespace "com.ahmed.saver"
+            compileSdk 35
+            defaultConfig {
+              applicationId "com.ahmed.saver"
+              minSdk 29
+              targetSdk 34
+              versionCode 2
+              versionName "2.0"
+            }
+            splits { abi { enable true; reset(); include "armeabi-v7a", "arm64-v8a"; universalApk false } }
+            packaging { jniLibs { useLegacyPackaging true } }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+            implementation "io.github.junkfood02.youtubedl-android:library:0.18.1"
+            implementation "io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1"
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="محمّل" android:icon="@drawable/icon"
+                android:extractNativeLibs="true" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".ShareActivity" android:exported="true" android:label="تحميل"
+                  android:excludeFromRecents="true" android:taskAffinity=""
+                  android:theme="@android:style/Theme.Translucent.NoTitleBar">
+                <intent-filter>
+                  <action android:name="android.intent.action.SEND"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <data android:mimeType="text/plain"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".DownloadService" android:exported="false" android:foregroundServiceType="dataSync"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/ahmed/saver/Ui.kt <<'EOF'
+          package com.ahmed.saver
+
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          val BG = Color.parseColor("#101018")
+          val CARD = Color.parseColor("#1C1C28")
+          val ACCENT = Color.parseColor("#7C5CFF")
+
+          val CHOICES = listOf(
+              "1080" to "🎬  أعلى جودة (حتى 1080p)",
+              "720" to "📺  متوسطة 720p",
+              "480" to "📱  خفيفة 480p",
+              "mp3" to "🎵  صوت فقط MP3"
+          )
+
+          fun Context.dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+
+          fun Context.rounded(color: Int, radius: Int = 16) = GradientDrawable().apply {
+              setColor(color)
+              cornerRadius = dp(radius).toFloat()
+          }
+
+          fun Context.label(value: String, size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+              text = value
+              textSize = size
+              setTextColor(color)
+              gravity = Gravity.CENTER
+          }
+
+          fun Context.button(value: String, color: Int, onClick: () -> Unit) = label(value, 16f).apply {
+              background = rounded(color)
+              setPadding(dp(16), dp(16), dp(16), dp(16))
+              setOnClickListener { onClick() }
+          }
+
+          fun LinearLayout.addSpaced(view: View) {
+              addView(view, LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(10) })
+          }
+
+          fun findUrl(text: String): String? = Regex("https?://\\S+").find(text)?.value
+
+          fun startDownload(context: Context, url: String, quality: String) {
+              context.startForegroundService(
+                  Intent(context, DownloadService::class.java).putExtra("url", url).putExtra("quality", quality)
+              )
+              Toast.makeText(context, "بدا التحميل", Toast.LENGTH_SHORT).show()
+          }
+          EOF
+          cat > app/src/main/java/com/ahmed/saver/ShareActivity.kt <<'EOF'
+          package com.ahmed.saver
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.Toast
+
+          class ShareActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val url = findUrl(intent.getStringExtra(Intent.EXTRA_TEXT) ?: "")
+                  if (url == null) {
+                      Toast.makeText(this, "ما لقيتش رابط", Toast.LENGTH_SHORT).show()
+                      finish()
+                      return
+                  }
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = rounded(BG, 24)
+                      setPadding(dp(20), dp(20), dp(20), dp(28))
+                      isClickable = true
+                      addView(label("واش تحب تحمّل؟", 18f))
+                  }
+                  CHOICES.forEach { (key, name) ->
+                      panel.addSpaced(button(name, if (key == "mp3") ACCENT else CARD) {
+                          startDownload(this, url, key)
+                          finish()
+                      })
+                  }
+                  val root = FrameLayout(this).apply {
+                      setBackgroundColor(Color.parseColor("#99000000"))
+                      setOnClickListener { finish() }
+                      addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  }
+                  setContentView(root)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/ahmed/saver/MainActivity.kt <<'EOF'
+          package com.ahmed.saver
+
+          import android.app.Activity
+          import android.content.ClipboardManager
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.View
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  }
+                  window.statusBarColor = BG
+                  window.navigationBarColor = BG
+                  window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  val input = EditText(this).apply {
+                      hint = "الصق الرابط هنا"
+                      setHintTextColor(Color.GRAY)
+                      setTextColor(Color.WHITE)
+                      background = rounded(CARD)
+                      setPadding(dp(16), dp(16), dp(16), dp(16))
+                      setSingleLine()
+                  }
+                  val page = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(40), dp(20), dp(20))
+                      addView(label("⬇️ محمّل", 30f))
+                      addSpaced(label("إنستا، فيسبوك، تيك توك وغيرهم\nمشاركة ← تحميل", 15f, Color.LTGRAY))
+                      addSpaced(input)
+                      addSpaced(button("📋  لصق", CARD) {
+                          val clip = getSystemService(ClipboardManager::class.java).primaryClip
+                          input.setText(clip?.getItemAt(0)?.coerceToText(this@MainActivity) ?: "")
+                      })
+                  }
+                  CHOICES.forEach { (key, name) ->
+                      page.addSpaced(button(name, ACCENT) {
+                          val url = findUrl(input.text.toString())
+                          if (url == null) {
+                              Toast.makeText(this, "ما لقيتش رابط", Toast.LENGTH_SHORT).show()
+                          } else {
+                              startDownload(this, url, key)
+                              input.setText("")
+                          }
+                      })
+                  }
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(BG)
+                      isFillViewport = true
+                      addView(page)
+                  })
+              }
+          }
+          EOF
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#7C5CFF" android:pathData="M54,4a50,50 0 1,0 0.1,0z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M47,26h14v28h13l-20,22l-20,-22h13z M32,80h44v8h-44z"/>
+          </vector>
+          EOF
+          cat > app/src/main/java/com/ahmed/saver/DownloadService.kt <<'EOF'
+          package com.ahmed.saver
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.util.Log
+          import android.widget.Toast
+          import com.yausername.ffmpeg.FFmpeg
+          import com.yausername.youtubedl_android.YoutubeDL
+          import com.yausername.youtubedl_android.YoutubeDLRequest
+          import java.io.File
+          import java.util.concurrent.Executors
+
+          class DownloadService : Service() {
+              private val worker = Executors.newSingleThreadExecutor()
+              private val main = Handler(Looper.getMainLooper())
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val manager = getSystemService(NotificationManager::class.java)
+                  manager.createNotificationChannel(NotificationChannel("dl", "التحميل", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, note("جاري التحميل...", true))
+                  val url = intent?.getStringExtra("url")
+                  val quality = intent?.getStringExtra("quality") ?: "1080"
+                  worker.execute {
+                      val message = try {
+                          if (url == null) throw IllegalStateException("no url")
+                          YoutubeDL.getInstance().init(applicationContext)
+                          FFmpeg.getInstance().init(applicationContext)
+                          try {
+                              download(url, quality)
+                          } catch (first: Exception) {
+                              // Sites change often: update yt-dlp, then retry once
+                              YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
+                              download(url, quality)
+                          }
+                          if (quality == "mp3") "تم الحفظ في Music/Saver ✅" else "تم الحفظ في المعرض ✅"
+                      } catch (e: Exception) {
+                          Log.e("saver", "download failed", e)
+                          "فشل التحميل: " + (e.message ?: "").trim().takeLast(200)
+                      }
+                      main.post { Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show() }
+                      manager.notify(1 + startId, note(message, false))
+                      stopSelf(startId)
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun note(text: String, busy: Boolean): Notification =
+                  Notification.Builder(this, "dl")
+                      .setSmallIcon(android.R.drawable.stat_sys_download)
+                      .setContentTitle("محمّل")
+                      .setContentText(text)
+                      .setStyle(Notification.BigTextStyle().bigText(text))
+                      .setProgress(0, 0, busy)
+                      .build()
+
+              private fun download(url: String, quality: String) {
+                  val dir = File(cacheDir, "job")
+                  dir.deleteRecursively()
+                  dir.mkdirs()
+                  val request = YoutubeDLRequest(url)
+                  request.addOption("--no-playlist")
+                  if (quality == "mp3") {
+                      request.addOption("-f", "ba/b")
+                      request.addOption("-x")
+                      request.addOption("--audio-format", "mp3")
+                  } else {
+                      request.addOption("-f", "bv*+ba/b")
+                      request.addOption("-S", "res:" + quality + ",vcodec:h264,ext:mp4:m4a")
+                      request.addOption("--merge-output-format", "mp4")
+                  }
+                  request.addOption("--no-mtime")
+                  request.addOption("-o", dir.absolutePath + "/%(title).50B_%(id)s_%(autonumber)s.%(ext)s")
+                  YoutubeDL.getInstance().execute(request)
+                  val files = dir.listFiles()?.filter { it.isFile && it.extension != "part" }.orEmpty()
+                  if (files.isEmpty()) throw IllegalStateException("ما لقيتش فيديو")
+                  files.forEach { save(it) }
+                  dir.deleteRecursively()
+              }
+
+              private fun save(file: File) {
+                  val audio = file.extension == "mp3"
+                  val type = when (file.extension) {
+                      "mp3" -> "audio/mpeg"
+                      "webm" -> "video/webm"
+                      else -> "video/mp4"
+                  }
+                  val values = ContentValues().apply {
+                      put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                      put(MediaStore.MediaColumns.MIME_TYPE, type)
+                      put(MediaStore.MediaColumns.RELATIVE_PATH, (if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES) + "/Saver")
+                  }
+                  val target = if (audio) MediaStore.Audio.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                  val uri = contentResolver.insert(target, values)
+                      ?: throw IllegalStateException("ما قدرتش نحفظ")
+                  contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/*.apk --title "APK ${{ github.run_number }}" --notes "APK"
